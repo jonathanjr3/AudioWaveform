@@ -1,172 +1,182 @@
 import AVFoundation
 import Accelerate
+import Observation
+import Synchronization
 
-/// Manages the lifecycle of the vDSP FFT setup pointer.
-/// This class uses the RAII pattern to ensure the pointer is created
-/// and destroyed properly.
-private final class FFTSetupManager: @unchecked Sendable {
-    let bufferSize: Int
-    let fftSetup: OpaquePointer
-    
-    init(bufferSize: Int) {
-        self.bufferSize = bufferSize
-        // Create the FFT setup object.
-        self.fftSetup = vDSP_DFT_zop_CreateSetup(nil, UInt(bufferSize), .FORWARD)!
+/// Owns a vDSP DFT setup, which must be destroyed manually.
+///
+/// `@unchecked Sendable` because the setup is never modified after it's created, and vDSP only reads from it.
+private final class DFTSetup: @unchecked Sendable {
+    let pointer: OpaquePointer
+
+    init?(length: Int) {
+        guard let pointer = vDSP_DFT_zop_CreateSetup(nil, vDSP_Length(length), .FORWARD) else { return nil }
+        self.pointer = pointer
     }
-    
+
     deinit {
-        // Destroy the FFT setup object when this manager is deinitialized.
-        vDSP_DFT_DestroySetup(fftSetup)
+        vDSP_DFT_DestroySetup(pointer)
     }
 }
 
-private final class AudioWaveformProcessor: @unchecked Sendable {
-    private let fftManager: FFTSetupManager
-    private let fftSize: Int
-    private let magnitudeCount: Int
-    private let lock = NSLock()
-    
-    private var realIn: [Float]
-    private var imagIn: [Float]
-    private var realOut: [Float]
-    private var imagOut: [Float]
-    private var magnitudes: [Float]
-    
-    init(fftSize: Int, magnitudeCount: Int) {
-        self.fftSize = fftSize
-        self.magnitudeCount = magnitudeCount
-        self.fftManager = FFTSetupManager(bufferSize: fftSize)
-        self.realIn = [Float](repeating: 0, count: fftSize)
-        self.imagIn = [Float](repeating: 0, count: fftSize)
-        self.realOut = [Float](repeating: 0, count: fftSize)
-        self.imagOut = [Float](repeating: 0, count: fftSize)
-        self.magnitudes = [Float](repeating: 0, count: magnitudeCount)
+/// Turns audio samples into the levels of frequency bands. Safe to call from any thread.
+final class AudioWaveformProcessor: Sendable {
+    /// The level of a full-scale tone. Silence is 0.
+    static let maximumLevel: Float = 100
+
+    /// Anything quieter is silence, in decibels relative to full scale.
+    private static let quietestDecibels: Float = -80
+
+    /// Buffers reused between calls.
+    private struct Buffers {
+        var realIn: [Float]
+        var imagIn: [Float]
+        var realOut: [Float]
+        var imagOut: [Float]
+        var magnitudes: [Float]
+        /// The FFT bins in each band, for the sample rate they were worked out for.
+        var bands: (sampleRate: Double, bins: [Range<Int>]) = (0, [])
     }
-    
-    func process(samples inputSamples: [Float]) -> [Float] {
-        lock.lock()
-        defer { lock.unlock() }
-        
-        if inputSamples.isEmpty {
-            magnitudes.withUnsafeMutableBufferPointer { pointer in
-                pointer.update(repeating: 0)
-            }
-            return magnitudes
+
+    let fftSize: Int
+    let bandCount: Int
+
+    private let frequencyRange: ClosedRange<Float>
+    private let setup: DFTSetup
+    private let window: [Float]
+    private let buffers: Mutex<Buffers>
+
+    init(fftSize: Int, bandCount: Int, frequencyRange: ClosedRange<Float>) {
+        var size = max(16, fftSize)
+        var setup = DFTSetup(length: size)
+        if setup == nil {
+            size = Self.nextPowerOfTwo(size)
+            setup = DFTSetup(length: size)
         }
-        
-        realIn.withUnsafeMutableBufferPointer { pointer in
-            pointer.update(repeating: 0)
+        guard let setup else {
+            preconditionFailure("Couldn't create an FFT of \(size) samples")
         }
-        let copyCount = min(inputSamples.count, fftSize)
-        if copyCount > 0 {
-            for index in 0..<copyCount {
-                realIn[index] = inputSamples[index]
-            }
-        }
-        imagIn.withUnsafeMutableBufferPointer { pointer in
-            pointer.update(repeating: 0)
-        }
-        realOut.withUnsafeMutableBufferPointer { pointer in
-            pointer.update(repeating: 0)
-        }
-        imagOut.withUnsafeMutableBufferPointer { pointer in
-            pointer.update(repeating: 0)
-        }
-        
-        realIn.withUnsafeMutableBufferPointer { realInPtr in
-            imagIn.withUnsafeMutableBufferPointer { imagInPtr in
-                realOut.withUnsafeMutableBufferPointer { realOutPtr in
-                    imagOut.withUnsafeMutableBufferPointer { imagOutPtr in
-                        vDSP_DFT_Execute(
-                            fftManager.fftSetup,
-                            realInPtr.baseAddress!,
-                            imagInPtr.baseAddress!,
-                            realOutPtr.baseAddress!,
-                            imagOutPtr.baseAddress!
-                        )
-                        
-                        var complex = DSPSplitComplex(
-                            realp: realOutPtr.baseAddress!,
-                            imagp: imagOutPtr.baseAddress!
-                        )
-                        vDSP_zvabs(&complex, 1, &magnitudes, 1, UInt(magnitudeCount))
-                    }
+
+        self.setup = setup
+        self.fftSize = size
+        self.bandCount = max(1, bandCount)
+        self.frequencyRange = frequencyRange
+        // A Hann window, doubled so that a steady tone keeps the height it has without a window.
+        self.window = vDSP.multiply(2, vDSP.window(ofType: Float.self, usingSequence: .hanningDenormalized, count: size, isHalfWindow: false))
+        let zeros = [Float](repeating: 0, count: size)
+        self.buffers = Mutex(Buffers(
+            realIn: zeros, imagIn: zeros, realOut: zeros, imagOut: zeros, magnitudes: [Float](repeating: 0, count: size / 2)
+        ))
+    }
+
+    var silence: [Float] { [Float](repeating: 0, count: bandCount) }
+
+    func process(buffer: AVAudioPCMBuffer) -> [Float] {
+        guard let channelData = buffer.floatChannelData?.pointee else { return silence }
+        let samples = UnsafeBufferPointer(start: channelData, count: Int(buffer.frameLength))
+        return process(samples: samples, sampleRate: buffer.format.sampleRate)
+    }
+
+    func process(samples: [Float], sampleRate: Double) -> [Float] {
+        samples.withUnsafeBufferPointer { process(samples: $0, sampleRate: sampleRate) }
+    }
+
+    private func process(samples: UnsafeBufferPointer<Float>, sampleRate: Double) -> [Float] {
+        let count = min(samples.count, fftSize)
+        guard count > 0, sampleRate > 0, let source = samples.baseAddress else { return silence }
+
+        return buffers.withLock { buffers in
+            // Samples past `count` are silent. The imaginary input is always zero, because audio is real.
+            vDSP.clear(&buffers.realIn)
+            if count == fftSize {
+                vDSP_vmul(source, 1, window, 1, &buffers.realIn, 1, vDSP_Length(count))
+            } else {
+                // The window only fits a whole frame. A shorter one is padded with silence instead.
+                buffers.realIn.withUnsafeMutableBufferPointer { destination in
+                    destination.baseAddress!.update(from: source, count: count)
                 }
             }
+
+            vDSP_DFT_Execute(setup.pointer, buffers.realIn, buffers.imagIn, &buffers.realOut, &buffers.imagOut)
+
+            // Only the first half: the rest mirrors it.
+            let binCount = vDSP_Length(fftSize / 2)
+            buffers.realOut.withUnsafeMutableBufferPointer { real in
+                buffers.imagOut.withUnsafeMutableBufferPointer { imaginary in
+                    var complex = DSPSplitComplex(realp: real.baseAddress!, imagp: imaginary.baseAddress!)
+                    vDSP_zvabs(&complex, 1, &buffers.magnitudes, 1, binCount)
+                }
+            }
+
+            if buffers.bands.sampleRate != sampleRate {
+                buffers.bands = (sampleRate, bins(sampleRate: Float(sampleRate)))
+            }
+            return buffers.bands.bins.map { bins in
+                // A full-scale tone has a magnitude of half the number of samples.
+                let amplitude = vDSP.maximum(buffers.magnitudes[bins]) * 2 / Float(count)
+                let decibels = 20 * log10(max(amplitude, .leastNormalMagnitude))
+                return min(max(1 - decibels / Self.quietestDecibels, 0), 1) * Self.maximumLevel
+            }
         }
-        
-        let upperBound: Float = 100
-        for index in magnitudes.indices {
-            magnitudes[index] = min(magnitudes[index], upperBound)
-        }
-        
-        return magnitudes
     }
-    
-    func process(buffer: AVAudioPCMBuffer) -> [Float] {
-        guard
-            let channelData = buffer.floatChannelData?.pointee,
-            buffer.frameLength > 0
-        else {
-            return [Float](repeating: 0, count: magnitudeCount)
+
+    /// The bins in each band. Bands are spaced logarithmically, as pitch is heard, and have at least one bin each.
+    private func bins(sampleRate: Float) -> [Range<Int>] {
+        let binWidth = sampleRate / Float(fftSize)
+        let lowest = max(frequencyRange.lowerBound, binWidth)
+        let highest = max(min(frequencyRange.upperBound, sampleRate / 2), lowest)
+
+        func bin(_ edge: Int) -> Int {
+            Int((lowest * pow(highest / lowest, Float(edge) / Float(bandCount)) / binWidth).rounded())
         }
-        
-        let frameCount = Int(buffer.frameLength)
-        let samples = Array(UnsafeBufferPointer(start: channelData, count: frameCount))
-        return process(samples: samples)
-    }
-    
-    func resetMagnitudes() -> [Float] {
-        lock.lock()
-        defer { lock.unlock() }
-        magnitudes.withUnsafeMutableBufferPointer { pointer in
-            pointer.update(repeating: 0)
+        return (0..<bandCount).map { band in
+            let start = min(max(bin(band), 1), fftSize / 2 - 1)
+            let end = min(max(bin(band + 1), start + 1), fftSize / 2)
+            return start..<end
         }
-        return magnitudes
     }
-    
-    var magnitudeVectorLength: Int {
-        magnitudeCount
+
+    private static func nextPowerOfTwo(_ value: Int) -> Int {
+        1 << (Int.bitWidth - (value - 1).leadingZeroBitCount)
     }
 }
 
+/// Publishes how loud each band of frequencies is, for ``AudioWaveformView`` to show.
 @MainActor
 @Observable
 public final class AudioWaveformMonitor {
     public static let shared = AudioWaveformMonitor()
-    
-    public private(set) var fftMagnitudes: [Float]
-    public var downsampledMagnitudes: [Float] {
-        guard fftMagnitudes.isEmpty == false else { return [] }
-        return stride(from: 0, to: fftMagnitudes.count, by: downsampleFactor).map {
-            fftMagnitudes[$0]
-        }
-    }
-    
+
+    /// The level of each band, from the lowest frequencies to the highest: 0 is silence, and 100 is full scale.
+    public private(set) var levels: [Float]
+
     private let processor: AudioWaveformProcessor
-    let downsampleFactor: Int
-    
-    public init(fftSize: Int = 4096, magnitudeCount: Int = 200, downSampleFactor: Int = 8) {
-        self.processor = AudioWaveformProcessor(fftSize: fftSize, magnitudeCount: magnitudeCount)
-        self.fftMagnitudes = [Float](repeating: 0, count: magnitudeCount)
-        self.downsampleFactor = max(1, downSampleFactor)
+
+    /// - Parameters:
+    ///   - fftSize: The number of samples in each FFT. Sizes that Accelerate doesn't support are rounded up to a power of two.
+    ///   - bandCount: The number of bands to show.
+    ///   - frequencyRange: The frequencies to show, in hertz.
+    public init(fftSize: Int = 4096, bandCount: Int = 25, frequencyRange: ClosedRange<Float> = 60...16_000) {
+        let processor = AudioWaveformProcessor(fftSize: fftSize, bandCount: bandCount, frequencyRange: frequencyRange)
+        self.processor = processor
+        self.levels = processor.silence
     }
-    
+
     public func reset() {
-        fftMagnitudes = processor.resetMagnitudes()
+        levels = processor.silence
     }
-    
+
     nonisolated public func process(buffer: AVAudioPCMBuffer) {
-        let magnitudes = processor.process(buffer: buffer)
-        Task { @MainActor [self] in
-            self.fftMagnitudes = magnitudes
-        }
+        show(processor.process(buffer: buffer))
     }
-    
-    nonisolated public func process(samples: [Float]) {
-        let magnitudes = processor.process(samples: samples)
-        Task { @MainActor [self] in
-            self.fftMagnitudes = magnitudes
+
+    nonisolated public func process(samples: [Float], sampleRate: Double) {
+        show(processor.process(samples: samples, sampleRate: sampleRate))
+    }
+
+    nonisolated private func show(_ levels: [Float]) {
+        Task { @MainActor [weak self] in
+            self?.levels = levels
         }
     }
 }

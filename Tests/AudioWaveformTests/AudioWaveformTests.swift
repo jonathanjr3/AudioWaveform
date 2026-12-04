@@ -1,67 +1,106 @@
+import AVFoundation
+import Foundation
 import Testing
 
-@testable import AudioWaveformMonitor
+@testable import AudioWaveform
 
-@Test("Monitor Initial State")
-func monitorInitialState() {
-    let monitor = AudioWaveformMonitor.shared
-
-    #expect(monitor.isMonitoring == false, "Monitor should not be active initially.")
-    #expect(
-        monitor.fftMagnitudes.count == 200,
-        "Initial FFT magnitudes array should have a count of 200.")
-    #expect(
-        monitor.fftMagnitudes.allSatisfy { $0 == 0 }, "All initial FFT magnitudes should be zero.")
+private func sine(_ frequency: Float, count: Int, sampleRate: Float = 44_100, amplitude: Float = 0.01) -> [Float] {
+    (0..<count).map { amplitude * sin(2 * .pi * frequency * Float($0) / sampleRate) }
 }
 
-@Test("Monitor Start and Stop Monitoring")
-func monitorStartAndStop() async {
-    let monitor = AudioWaveformMonitor.shared
+@Suite("Processor")
+struct AudioWaveformProcessorTests {
+    private let processor = AudioWaveformProcessor(fftSize: 4096, bandCount: 25, frequencyRange: 60...16_000)
 
-    // This test checks the state of `isMonitoring` but cannot verify audio processing in a test environment.
-    await monitor.startMonitoring()
-    #expect(monitor.isMonitoring == true, "Monitor should be active after starting.")
-
-    monitor.stopMonitoring()
-    #expect(monitor.isMonitoring == false, "Monitor should be inactive after stopping.")
-    #expect(
-        monitor.fftMagnitudes.allSatisfy { $0 == 0 },
-        "FFT magnitudes should be reset to zero after stopping.")
-}
-
-@Test("FFT Data Processing")
-func fftDataProcessing() async {
-    let monitor = AudioWaveformMonitor.shared
-
-    // Create a sample sine wave to test the FFT
-    let sampleCount = 8192
-    let frequency: Float = 440.0
-    let sampleRate: Float = 44100.0
-    let sineWave = (0..<sampleCount).map {
-        sin(2.0 * .pi * frequency * Float($0) / sampleRate)
+    @Test("A tone shows up in the band for its frequency, at any sample rate", arguments: [Float(100), 1_000, 5_000, 12_000], [44_100.0, 48_000])
+    func toneBand(frequency: Float, sampleRate: Double) throws {
+        let levels = processor.process(
+            samples: sine(frequency, count: 4096, sampleRate: Float(sampleRate), amplitude: 0.1), sampleRate: sampleRate
+        )
+        #expect(levels.count == 25)
+        let peak = try #require(levels.indices.max { levels[$0] < levels[$1] })
+        let expected = log(frequency / 60) / log(16_000 / 60) * 25
+        #expect(abs(Float(peak) + 0.5 - expected) <= 1.2)
     }
 
-    let magnitudes = await monitor.performFFT(data: sineWave)
+    @Test("Levels are in decibels", arguments: [(Float(1), Float(100)), (0.1, 75), (0.01, 50), (0.00001, 0)])
+    func levels(amplitude: Float, expected: Float) throws {
+        // Exactly on a bin, so that all of the tone is in it.
+        let samples = sine(93 * 44_100 / 4096, count: 4096, amplitude: amplitude)
+        let peak = try #require(processor.process(samples: samples, sampleRate: 44_100).max())
+        #expect(abs(peak - expected) < 1)
+    }
 
-    #expect(magnitudes.count == 200, "The number of magnitude values should be 200.")
-    #expect(magnitudes.allSatisfy { $0 >= 0 }, "Magnitudes cannot be negative.")
+    @Test("Any range and size works", arguments: [Float(0)...1, 20...20, 30_000...90_000, 0...100_000], [0, 1, 25, 500])
+    func extremeRanges(range: ClosedRange<Float>, count: Int) {
+        for fftSize in [16, 4096] {
+            let processor = AudioWaveformProcessor(fftSize: fftSize, bandCount: count, frequencyRange: range)
+            let levels = processor.process(samples: sine(1_000, count: fftSize), sampleRate: 44_100)
+            #expect(levels.count == max(1, count))
+            #expect(levels.allSatisfy { (0...100).contains($0) })
+        }
+    }
 
-    // Find the peak magnitude, which should correspond to our input frequency
-    if let maxMagnitude = magnitudes.max(), maxMagnitude > 0 {
-        // Test passed: The FFT produced a non-zero output
-    } else {
-        Issue.record("The FFT did not produce a valid peak for a known sine wave input.")
+    @Test("Sizes vDSP doesn't support are rounded up", arguments: [(-1, 16), (0, 16), (1000, 1024), (1024, 1024), (1500, 2048)])
+    func unsupportedSize(requested: Int, actual: Int) {
+        #expect(AudioWaveformProcessor(fftSize: requested, bandCount: 8, frequencyRange: 60...16_000).fftSize == actual)
+    }
+
+    @Test("Silence, and no input at all, are zero")
+    func silence() {
+        let zeros = [Float](repeating: 0, count: 25)
+        #expect(processor.process(samples: [Float](repeating: 0, count: 4096), sampleRate: 44_100) == zeros)
+        #expect(processor.process(samples: [], sampleRate: 44_100) == zeros)
+        #expect(processor.process(samples: sine(440, count: 4096), sampleRate: 0) == zeros)
+    }
+
+    @Test("Short input is padded, and leaves nothing behind for the next call")
+    func shortInput() {
+        let first = processor.process(samples: sine(1_000, count: 1024), sampleRate: 44_100)
+        _ = processor.process(samples: sine(3_000, count: 4096), sampleRate: 44_100)
+        #expect(processor.process(samples: sine(1_000, count: 1024), sampleRate: 44_100) == first)
+        #expect(first.contains { $0 > 0 })
+    }
+
+    @Test("A buffer gives the same result as its samples")
+    func buffer() throws {
+        let samples = sine(440, count: 4096, sampleRate: 48_000)
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))
+        let buffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4096))
+        buffer.frameLength = 4096
+        let channel = try #require(buffer.floatChannelData?.pointee)
+        for (index, sample) in samples.enumerated() { channel[index] = sample }
+        #expect(processor.process(buffer: buffer) == processor.process(samples: samples, sampleRate: 48_000))
     }
 }
 
-@Test("View Initialization and Properties")
-func viewInitialization() {
-    let color = Color.green
-    let chartType = WaveformChartType.bar
+@MainActor
+@Suite("Monitor")
+struct AudioWaveformMonitorTests {
+    @Test("Starts silent, shows what it processes, and resets")
+    func processing() async {
+        let monitor = AudioWaveformMonitor()
+        let silence = [Float](repeating: 0, count: 25)
+        #expect(monitor.levels == silence)
 
-    let view = AudioWaveformView(color: color, chartType: chartType)
+        monitor.process(samples: sine(1_000, count: 4096), sampleRate: 44_100)
+        while monitor.levels == silence { await Task.yield() }
 
-    // Directly testing SwiftUI properties is complex, but we can check the configuration.
-    #expect(view.color == color, "The view's color should be configurable.")
-    #expect(view.chartType == chartType, "The view's chart type should be configurable.")
+        monitor.reset()
+        #expect(monitor.levels == silence)
+    }
+}
+
+@Suite("Animatable levels")
+struct AnimatableLevelsTests {
+    @Test("Interpolates like any other vector, even between different numbers of bands")
+    func interpolation() {
+        let from = AnimatableLevels(values: [0, 100])
+        let to = AnimatableLevels(values: [50, 0, 80])
+        var change = to - from
+        change.scale(by: 0.5)
+        #expect((from + change).values == [25, 50, 40])
+        #expect((from + .zero) == from)
+        #expect(AnimatableLevels(values: [3, 4]).magnitudeSquared == 25)
+    }
 }

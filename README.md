@@ -6,7 +6,7 @@ This package is inspired by and based on the concepts presented in the article [
 
 ## Features
 
-- ⚡ **Real-Time FFT Processing** – Uses Accelerate to transform incoming audio into magnitude bins optimised for visualisation.
+- ⚡ **Real-Time FFT Processing** – Uses Accelerate to transform incoming audio into frequency bands optimised for visualisation.
 - 🎨 **Customisable SwiftUI View** – Render the waveform as a line, bar, area, or capsule chart and style it with colours or gradients.
 
 ## Requirements
@@ -29,8 +29,8 @@ This package is inspired by and based on the concepts presented in the article [
 
 The package exposes two primary types:
 
-- `AudioWaveformMonitor`: receives audio samples and publishes FFT magnitudes that your UI can observe.
-- `AudioWaveformView`: a SwiftUI view that visualises those magnitudes in waveforms
+- `AudioWaveformMonitor`: receives audio samples and publishes band levels that your UI can observe.
+- `AudioWaveformView`: a SwiftUI view that visualises those levels as waveforms
 
 ### 1. Request Microphone Permission
 
@@ -72,7 +72,7 @@ final class AudioCaptureController {
 
 **Note:** Set `AudioWaveformMonitor`'s `fftSize` to the same value you pass as the tap's `bufferSize`. Matching the sizes avoids extra zero-padding work and ensures the FFT represents the exact frames you captured.
 
-If you are working with raw sample arrays (for example, from a network stream), call `monitor.process(samples:)` instead.
+If you are working with raw sample arrays (for example, from a network stream), call `monitor.process(samples:sampleRate:)` instead.
 
 ### 3. Display the Waveform in SwiftUI
 
@@ -109,7 +109,7 @@ Configure the view at creation time:
 
 ```swift
 AudioWaveformView(
-    monitor: AudioWaveformMonitor(fftSize: 4096, magnitudeCount: 128, downsampleFactor: 8),
+    monitor: AudioWaveformMonitor(bandCount: 20, frequencyRange: 80...8_000),
     style: LinearGradient(colors: [.green, .blue], startPoint: .bottom, endPoint: .top),
     chartType: .capsule,
     interpolationMethod: .monotone,
@@ -117,15 +117,15 @@ AudioWaveformView(
 )
 ```
 
-- `fftSize` / `magnitudeCount`: control FFT resolution if you initialise a custom monitor.
+- `fftSize`: controls FFT resolution if you initialise a custom monitor.
+- `bandCount` / `frequencyRange`: how many bands to show, and the frequencies they cover. Bands are spaced logarithmically, as pitch is heard. The default is 25 bands from 60 Hz to 16 kHz.
 - `style`: accepts any `ShapeStyle` (`Color`, `LinearGradient`, `AngularGradient`, etc.).
 - `chartType`: `.line`, `.bar`, `.area`, or `.capsule` for a rounded bar style similar to digital waveforms.
 - `renderSize`: optionally pin the capsule waveform to a fixed size so spacing and bar width match your design.
 - `interpolationMethod`: forwarded to Swift Charts for smooth curves.
-- `downsampleFactor`: skip bins to simplify the waveform.
 
-Call `monitor.reset()` when you end a recording to clear the visualization. When using `.capsule`, provide a `renderSize` and an apt `downsampleFactor` to fit within the given width.
+Call `monitor.reset()` when you end a recording to clear the visualization. When using `.capsule`, provide a `renderSize` and an apt `bandCount` to fit within the given width.
 
 ## Advanced Notes
 
-- The processor clamps magnitudes to `0...100` by default, adjust UI scaling via `downsampleFactor` or Swift Charts modifiers.
+- Levels are in decibels: 0 is -80 dB or quieter, and 100 is full scale.

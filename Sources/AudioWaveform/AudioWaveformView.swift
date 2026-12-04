@@ -1,7 +1,7 @@
 import SwiftUI
 import Charts
 
-public enum WaveformChartType {
+public enum WaveformChartType: Sendable {
     case line
     case bar
     case area
@@ -9,13 +9,12 @@ public enum WaveformChartType {
 }
 
 public struct AudioWaveformView: View {
-    @State private var monitor: AudioWaveformMonitor
+    private let monitor: AudioWaveformMonitor
 
     private let style: AnyShapeStyle
     private let chartType: WaveformChartType
     private let interpolationMethod: InterpolationMethod
     private let renderSize: CGSize?
-    private let capsuleHeightScale: CGFloat = 0.75
 
     public init<S: ShapeStyle>(
         monitor: AudioWaveformMonitor = .shared,
@@ -32,73 +31,105 @@ public struct AudioWaveformView: View {
     }
 
     public var body: some View {
+        // Read here only. Anything that reads them separately, such as a `GeometryReader`, may be updated
+        // before this body, and so before the animation below is set.
+        let levels = monitor.levels
         Group {
             switch chartType {
             case .capsule:
-                capsuleWaveform
+                CapsuleWaveform(levels: levels)
+                    .fill(style)
+                    .frame(width: renderSize?.width, height: renderSize?.height)
             default:
-                chartWaveform
+                chartWaveform(levels: levels)
             }
         }
-        .animation(.easeOut, value: monitor.downsampledMagnitudes)
+        .animation(.easeOut, value: levels)
     }
 
-    private var chartWaveform: some View {
-        Chart(Array(monitor.downsampledMagnitudes.enumerated()), id: \.offset) { index, value in
-            if chartType == .line {
-                LineMark(
-                    x: .value("Frequency", index * monitor.downsampleFactor),
-                    y: .value("Magnitude", value)
-                )
-                .interpolationMethod(interpolationMethod)
+    private func chartWaveform(levels: [Float]) -> some View {
+        Chart(Array(levels.enumerated()), id: \.offset) { index, level in
+            switch chartType {
+            case .bar:
+                // A category for each band, so that the bars share the width there is.
+                BarMark(x: .value("Frequency", String(index)), y: .value("Level", level), width: .ratio(0.7))
                 .foregroundStyle(style)
-            } else if chartType == .bar {
-                BarMark(
-                    x: .value("Frequency", index * monitor.downsampleFactor),
-                    y: .value("Magnitude", value),
-                    width: .fixed(CGFloat(max(1, monitor.downsampleFactor)))
-                )
-                .foregroundStyle(style)
-            } else {
-                AreaMark(
-                    x: .value("Frequency", index * monitor.downsampleFactor),
-                    y: .value("Magnitude", value)
-                )
-                .interpolationMethod(interpolationMethod)
-                .foregroundStyle(style)
+            case .area:
+                AreaMark(x: .value("Frequency", index), y: .value("Level", level))
+                    .interpolationMethod(interpolationMethod)
+                    .foregroundStyle(style)
+            case .line, .capsule:
+                LineMark(x: .value("Frequency", index), y: .value("Level", level))
+                    .interpolationMethod(interpolationMethod)
+                    .foregroundStyle(style)
             }
         }
         .chartXAxis(.hidden)
         .chartYAxis(.hidden)
-        .chartYScale(domain: 0...max(monitor.fftMagnitudes.max() ?? 0, 100))
+        .chartYScale(domain: 0...AudioWaveformProcessor.maximumLevel)
+    }
+}
+
+/// A row of vertically centered capsules, one for each level.
+private struct CapsuleWaveform: Shape {
+    var levels: AnimatableLevels
+
+    init(levels: [Float]) {
+        self.levels = AnimatableLevels(values: levels)
     }
 
-    private var capsuleWaveform: some View {
-        GeometryReader { geometry in
-            let size = renderSize ?? geometry.size
-            let values = monitor.downsampledMagnitudes
-            let maxValue = max(values.max() ?? 1, 1)
-            let count = max(values.count, 1)
-            let step = size.width / CGFloat(count)
-            let minWidth = size.width * 0.01
-            let candidateWidth = step * 0.55
-            let barWidth = min(max(candidateWidth, minWidth), step)
-            let spacing = max(step - barWidth, 0)
-            let minHeight = max(barWidth, size.height * 0.05)
+    var animatableData: AnimatableLevels {
+        get { levels }
+        set { levels = newValue }
+    }
 
-            HStack(alignment: .center, spacing: spacing) {
-                ForEach(Array(values.enumerated()), id: \.offset) { _, value in
-                    let normalized = CGFloat(value) / CGFloat(maxValue)
-                    let dampened = normalized * capsuleHeightScale
-                    let height = max(minHeight, dampened * size.height)
-                    Capsule()
-                        .fill(style)
-                        .frame(width: barWidth, height: height)
-                        .frame(maxHeight: .infinity, alignment: .center)
-                }
+    func path(in rect: CGRect) -> Path {
+        let step = rect.width / CGFloat(max(levels.values.count, 1))
+        let width = min(max(step * 0.55, rect.width * 0.01), step)
+        let minHeight = max(width, rect.height * 0.05)
+
+        return Path { path in
+            for (index, level) in levels.values.enumerated() {
+                let fraction = CGFloat(level / AudioWaveformProcessor.maximumLevel)
+                let height = min(max(minHeight, fraction * rect.height), rect.height)
+                let bar = CGRect(
+                    x: rect.minX + (CGFloat(index) + 0.5) * step - width / 2,
+                    y: rect.midY - height / 2,
+                    width: width,
+                    height: height
+                )
+                path.addRoundedRect(in: bar, cornerSize: CGSize(width: width / 2, height: width / 2))
             }
-            .frame(width: size.width, height: size.height, alignment: .center)
         }
-        .frame(width: renderSize?.width, height: renderSize?.height)
+    }
+}
+
+/// Levels that SwiftUI can animate. Missing values count as 0, so the number of bands may change.
+struct AnimatableLevels: VectorArithmetic {
+    var values: [Float]
+
+    static let zero = AnimatableLevels(values: [])
+
+    static func + (lhs: Self, rhs: Self) -> Self { combine(lhs, rhs, +) }
+    static func - (lhs: Self, rhs: Self) -> Self { combine(lhs, rhs, -) }
+
+    mutating func scale(by factor: Double) {
+        for index in values.indices {
+            values[index] *= Float(factor)
+        }
+    }
+
+    var magnitudeSquared: Double {
+        values.reduce(0) { $0 + Double($1 * $1) }
+    }
+
+    private static func combine(_ lhs: Self, _ rhs: Self, _ operation: (Float, Float) -> Float) -> Self {
+        let count = max(lhs.values.count, rhs.values.count)
+        return AnimatableLevels(values: (0..<count).map { index in
+            operation(
+                index < lhs.values.count ? lhs.values[index] : 0,
+                index < rhs.values.count ? rhs.values[index] : 0
+            )
+        })
     }
 }
