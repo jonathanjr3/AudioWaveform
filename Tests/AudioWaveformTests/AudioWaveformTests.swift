@@ -8,6 +8,8 @@ private func sine(_ frequency: Float, count: Int, sampleRate: Float = 44_100, am
     (0..<count).map { amplitude * sin(2 * .pi * frequency * Float($0) / sampleRate) }
 }
 
+private let silentLevels = [Float](repeating: 0, count: 25)
+
 @Suite("Processor")
 struct AudioWaveformProcessorTests {
     private let processor = AudioWaveformProcessor(fftSize: 4096, bandCount: 25, frequencyRange: 60...16_000)
@@ -48,10 +50,9 @@ struct AudioWaveformProcessorTests {
 
     @Test("Silence, and no input at all, are zero")
     func silence() {
-        let zeros = [Float](repeating: 0, count: 25)
-        #expect(processor.process(samples: [Float](repeating: 0, count: 4096), sampleRate: 44_100) == zeros)
-        #expect(processor.process(samples: [], sampleRate: 44_100) == zeros)
-        #expect(processor.process(samples: sine(440, count: 4096), sampleRate: 0) == zeros)
+        #expect(processor.process(samples: [Float](repeating: 0, count: 4096), sampleRate: 44_100) == silentLevels)
+        #expect(processor.process(samples: [], sampleRate: 44_100) == silentLevels)
+        #expect(processor.process(samples: sine(440, count: 4096), sampleRate: 0) == silentLevels)
     }
 
     @Test("Short input is padded, and leaves nothing behind for the next call")
@@ -75,19 +76,27 @@ struct AudioWaveformProcessorTests {
 }
 
 @MainActor
-@Suite("Monitor")
+@Suite("Monitor", .timeLimit(.minutes(1)))
 struct AudioWaveformMonitorTests {
     @Test("Starts silent, shows what it processes, and resets")
     func processing() async {
         let monitor = AudioWaveformMonitor()
-        let silence = [Float](repeating: 0, count: 25)
-        #expect(monitor.levels == silence)
+        #expect(monitor.levels == silentLevels)
 
         monitor.process(samples: sine(1_000, count: 4096), sampleRate: 44_100)
-        while monitor.levels == silence { await Task.yield() }
+        while monitor.levels == silentLevels { await Task.yield() }
 
         monitor.reset()
-        #expect(monitor.levels == silence)
+        #expect(monitor.levels == silentLevels)
+    }
+
+    @Test("Resetting drops levels that are waiting to be shown")
+    func resetDropsPending() async {
+        let monitor = AudioWaveformMonitor()
+        monitor.process(samples: sine(1_000, count: 4096), sampleRate: 44_100)
+        monitor.reset()
+        for _ in 0..<100 { await Task.yield() }
+        #expect(monitor.levels == silentLevels)
     }
 }
 
