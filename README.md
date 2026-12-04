@@ -13,8 +13,8 @@ This package is inspired by and based on the concepts presented in the article [
 
 - iOS 18.0+
 - macOS 15.0+
-- Xcode 16.0+
-- Swift 6.0+
+- Xcode 26.0+
+- Swift 6.2+
 
 ## Installation
 
@@ -83,7 +83,7 @@ import SwiftUI
 import AudioWaveform
 
 struct ContentView: View {
-    @State private var monitor = AudioWaveformMonitor.shared
+    private let monitor = AudioWaveformMonitor.shared
 
     var body: some View {
         VStack(spacing: 32) {
@@ -112,19 +112,18 @@ AudioWaveformView(
     monitor: AudioWaveformMonitor(bandCount: 20, frequencyRange: 80...8_000),
     style: LinearGradient(colors: [.green, .blue], startPoint: .bottom, endPoint: .top),
     chartType: .capsule,
-    interpolationMethod: .monotone,
-    renderSize: CGSize(width: 240, height: 96)
+    interpolationMethod: .monotone
 )
+.frame(width: 240, height: 96)
 ```
 
 - `fftSize`: controls FFT resolution if you initialise a custom monitor.
 - `bandCount` / `frequencyRange`: how many bands to show, and the frequencies they cover. Bands are spaced logarithmically, as pitch is heard. The default is 25 bands from 60 Hz to 16 kHz.
 - `style`: accepts any `ShapeStyle` (`Color`, `LinearGradient`, `AngularGradient`, etc.).
 - `chartType`: `.line`, `.bar`, `.area`, or `.capsule` for a rounded bar style similar to digital waveforms.
-- `renderSize`: optionally pin the capsule waveform to a fixed size so spacing and bar width match your design.
 - `interpolationMethod`: forwarded to Swift Charts for smooth curves.
 
-Call `monitor.reset()` when you end a recording to clear the visualization. When using `.capsule`, provide a `renderSize` and an apt `bandCount` to fit within the given width.
+Every style fills the space it's given, so size it with `.frame` like any other view. Call `monitor.reset()` when you end a recording to clear the visualization.
 
 ## Advanced Notes
 

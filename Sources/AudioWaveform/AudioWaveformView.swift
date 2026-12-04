@@ -14,20 +14,17 @@ public struct AudioWaveformView: View {
     private let style: AnyShapeStyle
     private let chartType: WaveformChartType
     private let interpolationMethod: InterpolationMethod
-    private let renderSize: CGSize?
 
     public init<S: ShapeStyle>(
         monitor: AudioWaveformMonitor = .shared,
         style: S = Color.blue,
         chartType: WaveformChartType = .line,
-        interpolationMethod: InterpolationMethod = .catmullRom,
-        renderSize: CGSize? = nil
+        interpolationMethod: InterpolationMethod = .catmullRom
     ) {
         self.monitor = monitor
         self.style = AnyShapeStyle(style)
         self.chartType = chartType
         self.interpolationMethod = interpolationMethod
-        self.renderSize = renderSize
     }
 
     public var body: some View {
@@ -39,7 +36,6 @@ public struct AudioWaveformView: View {
             case .capsule:
                 CapsuleWaveform(levels: levels)
                     .fill(style)
-                    .frame(width: renderSize?.width, height: renderSize?.height)
             default:
                 chartWaveform(levels: levels)
             }
@@ -48,17 +44,19 @@ public struct AudioWaveformView: View {
     }
 
     private func chartWaveform(levels: [Float]) -> some View {
-        Chart(Array(levels.enumerated()), id: \.offset) { index, level in
+        // Each index is a fixed band of frequencies, so it is the band's identity.
+        Chart(levels.indices, id: \.self) { index in
+            let level = levels[index]
             switch chartType {
             case .bar:
                 // A category for each band, so that the bars share the width there is.
                 BarMark(x: .value("Frequency", String(index)), y: .value("Level", level), width: .ratio(0.7))
-                .foregroundStyle(style)
+                    .foregroundStyle(style)
             case .area:
                 AreaMark(x: .value("Frequency", index), y: .value("Level", level))
                     .interpolationMethod(interpolationMethod)
                     .foregroundStyle(style)
-            case .line, .capsule:
+            default:
                 LineMark(x: .value("Frequency", index), y: .value("Level", level))
                     .interpolationMethod(interpolationMethod)
                     .foregroundStyle(style)
@@ -71,35 +69,38 @@ public struct AudioWaveformView: View {
 }
 
 /// A row of vertically centered capsules, one for each level.
-private struct CapsuleWaveform: Shape {
+@Animatable
+struct CapsuleWaveform: Shape {
     var levels: AnimatableLevels
 
     init(levels: [Float]) {
         self.levels = AnimatableLevels(values: levels)
     }
 
-    var animatableData: AnimatableLevels {
-        get { levels }
-        set { levels = newValue }
+    func path(in rect: CGRect) -> Path {
+        Path { path in
+            for bar in Self.bars(levels: levels.values, in: rect) {
+                path.addRoundedRect(in: bar, cornerSize: CGSize(width: bar.width / 2, height: bar.width / 2))
+            }
+        }
     }
 
-    func path(in rect: CGRect) -> Path {
-        let step = rect.width / CGFloat(max(levels.values.count, 1))
-        let width = min(max(step * 0.55, rect.width * 0.01), step)
+    /// The frame of each capsule. Each is at least as tall as it is wide, so its ends are always round.
+    static func bars(levels: [Float], in rect: CGRect) -> [CGRect] {
+        let step = rect.width / CGFloat(max(levels.count, 1))
+        // No wider than half the height, so loud bands in a short space still read as capsules, not blobs.
+        let width = min(max(step * 0.55, rect.width * 0.01), step, rect.height / 2)
         let minHeight = max(width, rect.height * 0.05)
 
-        return Path { path in
-            for (index, level) in levels.values.enumerated() {
-                let fraction = CGFloat(level / AudioWaveformProcessor.maximumLevel)
-                let height = min(max(minHeight, fraction * rect.height), rect.height)
-                let bar = CGRect(
-                    x: rect.minX + (CGFloat(index) + 0.5) * step - width / 2,
-                    y: rect.midY - height / 2,
-                    width: width,
-                    height: height
-                )
-                path.addRoundedRect(in: bar, cornerSize: CGSize(width: width / 2, height: width / 2))
-            }
+        return levels.enumerated().map { index, level in
+            let fraction = CGFloat(level / AudioWaveformProcessor.maximumLevel)
+            let height = min(max(minHeight, fraction * rect.height), rect.height)
+            return CGRect(
+                x: rect.minX + (CGFloat(index) + 0.5) * step - width / 2,
+                y: rect.midY - height / 2,
+                width: width,
+                height: height
+            )
         }
     }
 }
